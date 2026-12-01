@@ -1,7 +1,9 @@
 FROM python:3.13-slim
 
 # Install system dependencies for OpenCV and other libs
-RUN apt-get update && apt-get install -y \
+# apt-get upgrade applies Debian security fixes not yet included in the base image
+# (e.g. libzstd1 CVE-2026-124851 detected by Trivy).
+RUN apt-get update && apt-get upgrade -y --no-install-recommends && apt-get install -y \
     libgl1 \
     libglib2.0-0 \
     libsm6 \
