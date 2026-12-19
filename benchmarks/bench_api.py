@@ -344,7 +344,8 @@ async def run_api_benchmark(args) -> Dict[str, Any]:
         "warning",
     ]
     print(f"[INFO] Starting uvicorn server on {base_url} (workers={args.workers}) ...")
-    proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    # Use DEVNULL instead of unread PIPE so verbose server logs cannot fill the OS pipe buffer and hang
+    proc = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         await _wait_for_server(base_url)
         print("[INFO] Server ready.")

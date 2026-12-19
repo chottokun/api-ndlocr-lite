@@ -291,6 +291,8 @@ async def ocr_endpoint(
         ocr_executor = getattr(request.app.state, "ocr_executor", None)
         ctx = semaphore if semaphore is not None else nullcontext()
         async with ctx:
+            if await request.is_disconnected():
+                raise HTTPException(status_code=499, detail="Client closed connection")
             result = await loop.run_in_executor(
                 ocr_executor, _call_engine_ocr, engine, img, filename, options
             )
@@ -422,6 +424,8 @@ async def openai_vision_endpoint(
         ocr_executor = getattr(raw_request.app.state, "ocr_executor", None)
         ctx = semaphore if semaphore is not None else nullcontext()
         async with ctx:
+            if await raw_request.is_disconnected():
+                raise HTTPException(status_code=499, detail="Client closed connection")
             result = await loop.run_in_executor(
                 ocr_executor, _call_engine_ocr, engine, img, "openai_image.jpg", options
             )
