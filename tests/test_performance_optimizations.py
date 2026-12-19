@@ -855,3 +855,112 @@ def test_ocr_profiled_returns_phase_breakdown_and_cascade_calls() -> None:
         assert profile["cascade_calls"] == {"r30": 1, "r50": 0, "r100": 0, "split200": 0}
     finally:
         engine.shutdown()
+
+
+def test_post_semaphore_disconnect_skips_engine_ocr(monkeypatch: Any) -> None:
+    """Clients disconnecting while waiting on ocr_semaphore must receive 499 without running engine.ocr."""
+    from starlette.requests import Request as StarletteRequest
+
+    monkeypatch.setenv("OCR_MAX_CONCURRENT_REQUESTS", "1")
+    png = _png_bytes(16, 16)
+    b64_uri = f"data:image/png;base64,{base64.b64encode(png).decode('ascii')}"
+    oai_payload = {
+        "model": "ndlocr-lite",
+        "messages": [
+            {"role": "user", "content": [{"type": "image_url", "image_url": {"url": b64_uri}}]}
+        ],
+    }
+
+    calls: List[str] = []
+
+    class _CountingFakeEngine:
+        def ocr(
+            self,
+            pil_image: Image.Image,
+            img_name: str = "image.jpg",
+            enable_character_inclusion: Optional[bool] = None,
+            enable_rich_markdown: Optional[bool] = None,
+            enable_table_structure: Optional[bool] = None,
+        ) -> Dict[str, Any]:
+            calls.append(img_name)
+            return {
+                "text": "ok",
+                "markdown": "ok",
+                "lines": [],
+                "img_info": {"width": pil_image.width, "height": pil_image.height, "name": img_name},
+            }
+
+        def shutdown(self) -> None:
+            return None
+
+    async def _run() -> None:
+        import src.api.main as main_mod
+
+        monkeypatch.setattr(main_mod, "NDLOCREngine", lambda **kwargs: _CountingFakeEngine())
+
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                # 1. Normal connected requests invoke engine.ocr and return 200
+                r_ok = await client.post("/v1/ocr", files={"file": ("ok.png", png, "image/png")})
+                assert r_ok.status_code == 200
+                o_ok = await client.post("/v1/chat/completions", json=oai_payload)
+                assert o_ok.status_code == 200
+                assert calls == ["ok.png", "openai_image.jpg"]
+
+                # 2. Simulate disconnect occurring while waiting on ocr_semaphore for /v1/ocr
+                calls.clear()
+                disc_checks = 0
+                entered_sem_wait = asyncio.Event()
+
+                async def _mock_disc_wait(self: StarletteRequest) -> bool:
+                    nonlocal disc_checks
+                    disc_checks += 1
+                    # 1st check (before semaphore) -> False; 2nd check (after acquiring semaphore) -> True
+                    return disc_checks >= 2
+
+                monkeypatch.setattr(StarletteRequest, "is_disconnected", _mock_disc_wait)
+
+                await app.state.ocr_semaphore.acquire()
+                try:
+                    async def _delayed_release() -> None:
+                        await asyncio.sleep(0.03)
+                        entered_sem_wait.set()
+                        app.state.ocr_semaphore.release()
+
+                    releaser = asyncio.create_task(_delayed_release())
+                    r_disc = await client.post("/v1/ocr", files={"file": ("disc.png", png, "image/png")})
+                    await releaser
+                finally:
+                    if not entered_sem_wait.is_set():
+                        app.state.ocr_semaphore.release()
+
+                assert r_disc.status_code == 499
+                assert r_disc.json()["detail"] == "Client closed connection"
+                assert disc_checks == 2
+                assert calls == []
+
+                # 3. Same check for /v1/chat/completions
+                disc_checks = 0
+                entered_sem_wait.clear()
+                await app.state.ocr_semaphore.acquire()
+                try:
+                    async def _delayed_release_oai() -> None:
+                        await asyncio.sleep(0.03)
+                        entered_sem_wait.set()
+                        app.state.ocr_semaphore.release()
+
+                    releaser_oai = asyncio.create_task(_delayed_release_oai())
+                    o_disc = await client.post("/v1/chat/completions", json=oai_payload)
+                    await releaser_oai
+                finally:
+                    if not entered_sem_wait.is_set():
+                        app.state.ocr_semaphore.release()
+
+                assert o_disc.status_code == 499
+                assert o_disc.json()["detail"] == "Client closed connection"
+                assert disc_checks == 2
+                assert calls == []
+
+    asyncio.run(_run())
+

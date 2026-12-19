@@ -374,6 +374,7 @@
 | **初期化高速化 (共通)** | `ORT_OPTIMIZED_MODEL_DIR=/path/to/opt_cache` | `ORT_ENABLE_ALL` グラフ最適化済み ONNX を永続キャッシュ |
 | **GPU (`CUDAExecutionProvider`)** | `DEVICE=cuda`, `ORT_CUDA_IO_BINDING=true`, `ORT_CUDA_IO_BINDING_DETECTOR=true`, `ORT_CUDA_IO_BINDING_TABLE=true`, `ORT_CUDA_IO_BINDING_RECOGNIZER=false`, `ORT_CUDA_CONV_ALGO_SEARCH=HEURISTIC`, `OCR_MAX_WORKERS=2` | 案 A が既定値。同一ランタイム A/B で `PARSEQ` 中央値が全 3 シナリオ最速（-1.0〜-1.8%）かつスパイク抑制。`all_off`/`all_on` との全体中央値差は ±1% 程度のため環境に応じ切替可能 |
 | **GPU + TensorRT (FP32 厳守)** | 上記 + `ORT_ENABLE_TENSORRT=true`, `ORT_TRT_CACHE_DIR=~/.cache/ndlocr-lite/trt_cache` | `trt_fp16_enable=False` を強制し精度劣化を防止。初回ビルド後はキャッシュから高速ロード |
+| **非同期ジョブキュー（低メモリ環境）** | `OCR_JOB_QUEUE_MAX_SIZE=10`〜`20`（既定 `100`） | `/v1/ocr/jobs` はキュー投入前に RGB 展開済み `PIL.Image` をメモリ保持するため、高解像度画像やメモリ制約環境では小さめに調整（飽和時は HTTP 503 を返却） |
 
 ### 9.2 実 GPU ホストでの計測コマンド（GPU 実機向け）
 
