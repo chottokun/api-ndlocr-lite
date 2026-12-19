@@ -43,8 +43,12 @@ RUN uv sync --frozen --no-dev --no-cache
 # Expose port
 EXPOSE 8000
 
-# Set PYTHONPATH to include src and submodule src
-ENV PYTHONPATH="/home/appuser/app:/home/appuser/app/extern/ndlocr-lite/src"
+# Set PYTHONPATH and CPU thread defaults to avoid oversubscription
+ENV PYTHONPATH="/home/appuser/app:/home/appuser/app/extern/ndlocr-lite/src" \
+    OPENCV_NUM_THREADS="1" \
+    OMP_NUM_THREADS="1" \
+    OPENBLAS_NUM_THREADS="1" \
+    OCR_MAX_CONCURRENT_REQUESTS="1"
 
 # Run the application
 CMD ["/home/appuser/app/.venv/bin/uvicorn", "src.api.main:app", "--host", "0.0.0.0", "--port", "8000"]

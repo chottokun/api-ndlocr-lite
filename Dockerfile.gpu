@@ -35,7 +35,9 @@ COPY . .
 
 # Install dependencies into /opt/venv using uv pip
 # Pin onnxruntime-gpu to a CUDA 12 build matching the CUDA 12.6 base image
-# (newer releases require CUDA 13 and fail to load the CUDA provider here)
+# (newer releases require CUDA 13 and fail to load the CUDA provider here).
+# Note: ENABLE_TABLE_STRUCTURE=true (tablecenternet_s_800_v3.onnx) uses ONNX DeformConv,
+# which requires ONNX Runtime 1.25+ (with a matching CUDA 13 base image).
 RUN uv pip install \
     "dill==0.3.8" \
     "fastapi>=0.133.1" \
@@ -51,11 +53,20 @@ RUN uv pip install \
     "pyyaml==6.0.1" \
     "reportlab==4.2.5" \
     "tqdm==4.66.4" \
-    "uvicorn>=0.41.0" \
+    "uvicorn[standard]>=0.41.0" \
     "defusedxml>=0.7.1" \
     "opencv-python-headless" \
     "python-dotenv>=1.0.0" \
     "onnxruntime-gpu==1.22.0"
+
+# GPU-tuned runtime defaults (strict FP32, bounded concurrency, IOBinding enabled)
+ENV OPENCV_NUM_THREADS="1" \
+    OMP_NUM_THREADS="1" \
+    OPENBLAS_NUM_THREADS="1" \
+    OCR_MAX_CONCURRENT_REQUESTS="1" \
+    ORT_CUDA_IO_BINDING="true" \
+    ORT_CUDA_IO_BINDING_RECOGNIZER="false" \
+    ORT_CUDA_CONV_ALGO_SEARCH="HEURISTIC"
 
 # Expose API port
 EXPOSE 8000

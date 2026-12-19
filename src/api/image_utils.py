@@ -21,6 +21,14 @@ MAX_IMAGE_SIZE = int(os.getenv("MAX_IMAGE_SIZE", 10 * 1024 * 1024)) # Default 10
 MAX_BODY_SIZE = int(os.getenv("MAX_BODY_SIZE", 15 * 1024 * 1024))   # Default 15MB
 MAX_PIXELS = int(os.getenv("MAX_PIXELS", 100_000_000))            # Default 100MP
 
+def _prepare_rgb_pil_image(img: Image.Image) -> Image.Image:
+    """Eagerly decompress PIL image pixels and normalize to RGB outside the OCR semaphore."""
+    img.load()
+    if img.mode != "RGB":
+        img = img.convert("RGB")
+    return img
+
+
 async def _get_image_and_options_from_request(
     request: Request,
     file: Optional[UploadFile],
@@ -60,19 +68,22 @@ async def _get_image_and_options_from_request(
             if cl and int(cl) > max_body_size:
                 raise HTTPException(status_code=413, detail="Request body too large")
 
-            body_bytes = b""
+            chunks = []
+            total_size = 0
             try:
                 async for chunk in request.stream():
-                    body_bytes += chunk
-                    if len(body_bytes) > max_body_size:
+                    total_size += len(chunk)
+                    if total_size > max_body_size:
                         raise HTTPException(status_code=413, detail="Request body too large")
+                    chunks.append(chunk)
             except ClientDisconnect:
                 logger.warning("Client disconnected during body streaming")
                 raise HTTPException(status_code=499, detail="Client closed connection")
 
-            if not body_bytes:
+            if not chunks:
                 raise HTTPException(status_code=400, detail="Empty request body")
 
+            body_bytes = b"".join(chunks)
             body = json.loads(body_bytes)
             ocr_req = OCRRequest(**body)
             options = {
@@ -101,9 +112,15 @@ async def _get_image_and_options_from_request(
     if img is None:
         raise HTTPException(status_code=400, detail="No image provided")
 
-    # Final dimension check to prevent memory exhaustion
+    # Final dimension check BEFORE decompressing pixel data (Decompression Bomb protection)
     if img.width * img.height > max_pixels:
         raise HTTPException(status_code=400, detail="Image dimensions too large")
+
+    try:
+        img = await asyncio.to_thread(_prepare_rgb_pil_image, img)
+    except (OSError, PIL.UnidentifiedImageError, ValueError) as e:
+        logger.warning(f"Failed to decode image pixels: {str(e)}")
+        raise HTTPException(status_code=400, detail="Invalid request: Invalid image data or format")
 
     return img, filename, options
 

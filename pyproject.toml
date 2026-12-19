@@ -21,7 +21,7 @@ dependencies = [
     "pyyaml==6.0.1",
     "reportlab==4.2.5",
     "tqdm==4.66.4",
-    "uvicorn>=0.41.0",
+    "uvicorn[standard]>=0.41.0",
     "opencv-python-headless",
     "defusedxml>=0.7.1",
     "python-dotenv>=1.0.0",

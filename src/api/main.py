@@ -1,9 +1,9 @@
 from fastapi import FastAPI, UploadFile, File, HTTPException, Request, BackgroundTasks, Depends
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
+from concurrent.futures import ThreadPoolExecutor
 import asyncio
 import io
 import uuid
-import json
 import binascii
 import PIL
 from PIL import Image
@@ -22,6 +22,7 @@ from src.api.job_store import InMemoryJobStore
 from src.api.image_utils import (
     _get_image_from_request,
     _get_image_and_options_from_request,
+    _prepare_rgb_pil_image,
     MAX_IMAGE_SIZE as MAX_IMAGE_SIZE,
     MAX_BODY_SIZE as MAX_BODY_SIZE,
     MAX_PIXELS as MAX_PIXELS,
@@ -30,6 +31,18 @@ from src.api.image_utils import (
 # Configure logging to provide visibility into API operations and background tasks
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+
+def _parse_positive_int_env(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if not raw:
+        return default
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        logger.warning("Invalid %s=%r; falling back to %d", name, raw, default)
+        return default
+
 
 def _engine_result_to_ocr_page(result: Dict[str, Any], index: int = 0) -> OCRPage:
     """
@@ -63,6 +76,38 @@ def _engine_result_to_ocr_page(result: Dict[str, Any], index: int = 0) -> OCRPag
 JOB_STORE_MAX_SIZE = int(os.getenv("JOB_STORE_MAX_SIZE", "1000"))
 JOB_STORE_TTL_SECONDS = float(os.getenv("JOB_STORE_TTL_SECONDS", "3600.0"))
 
+
+async def _ocr_job_worker(app: FastAPI) -> None:
+    """Bounded background worker draining job_queue under the shared OCR concurrency semaphore."""
+    while True:
+        item = await app.state.job_queue.get()
+        try:
+            job_id, img, filename, options = item
+            engine = getattr(app.state, "engine", None)
+            job_store = getattr(app.state, "job_store", None)
+            semaphore = getattr(app.state, "ocr_semaphore", None)
+            ocr_executor = getattr(app.state, "ocr_executor", None)
+            loop = asyncio.get_running_loop()
+            ctx = semaphore if semaphore is not None else nullcontext()
+            async with ctx:
+                await loop.run_in_executor(
+                    ocr_executor,
+                    process_ocr_job,
+                    job_id,
+                    img,
+                    filename,
+                    engine,
+                    job_store,
+                    options,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Unexpected error in OCR job worker")
+        finally:
+            app.state.job_queue.task_done()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """
@@ -84,6 +129,9 @@ async def lifespan(app: FastAPI):
     enable_character_inclusion = os.getenv("ENABLE_CHARACTER_INCLUSION", "false").lower() == "true"
     enable_rich_markdown = os.getenv("ENABLE_RICH_MARKDOWN", "false").lower() == "true"
     enable_table_structure = os.getenv("ENABLE_TABLE_STRUCTURE", "false").lower() == "true"
+    max_concurrent = _parse_positive_int_env("OCR_MAX_CONCURRENT_REQUESTS", 1)
+    job_queue_max_size = _parse_positive_int_env("OCR_JOB_QUEUE_MAX_SIZE", 100)
+
     app.state.engine = NDLOCREngine(
         device=device,
         enable_tcy=enable_tcy,
@@ -92,8 +140,26 @@ async def lifespan(app: FastAPI):
         enable_table_structure=enable_table_structure,
     )
     app.state.job_store = InMemoryJobStore(max_size=JOB_STORE_MAX_SIZE, ttl_seconds=JOB_STORE_TTL_SECONDS)
+    app.state.ocr_semaphore = asyncio.Semaphore(max_concurrent)
+    app.state.ocr_executor = ThreadPoolExecutor(
+        max_workers=max_concurrent,
+        thread_name_prefix="ocr_req",
+    )
+    app.state.job_queue = asyncio.Queue(maxsize=job_queue_max_size)
+    app.state.job_workers = [
+        asyncio.create_task(_ocr_job_worker(app), name=f"ocr_job_worker_{i}")
+        for i in range(max_concurrent)
+    ]
     yield
     logger.info("Shutting down...")
+    job_workers = getattr(app.state, "job_workers", [])
+    for worker in job_workers:
+        worker.cancel()
+    if job_workers:
+        await asyncio.gather(*job_workers, return_exceptions=True)
+    ocr_executor = getattr(app.state, "ocr_executor", None)
+    if ocr_executor is not None:
+        ocr_executor.shutdown(wait=False, cancel_futures=True)
     # Clean up engine resources (e.g., ThreadPoolExecutor)
     if hasattr(app.state, "engine") and app.state.engine is not None:
         app.state.engine.shutdown()
@@ -219,9 +285,15 @@ async def ocr_endpoint(
         raise HTTPException(status_code=499, detail="Client closed connection")
 
     try:
-        # Run CPU-bound OCR processing in a thread pool to avoid blocking the event loop
+        # Run CPU-bound OCR processing in a bounded executor/semaphore to prevent CPU thrashing
         loop = asyncio.get_running_loop()
-        result = await loop.run_in_executor(None, _call_engine_ocr, engine, img, filename, options)
+        semaphore = getattr(request.app.state, "ocr_semaphore", None)
+        ocr_executor = getattr(request.app.state, "ocr_executor", None)
+        ctx = semaphore if semaphore is not None else nullcontext()
+        async with ctx:
+            result = await loop.run_in_executor(
+                ocr_executor, _call_engine_ocr, engine, img, filename, options
+            )
 
         if await request.is_disconnected():
             raise HTTPException(status_code=499, detail="Client closed connection")
@@ -259,11 +331,21 @@ async def create_ocr_job(
     if await request.is_disconnected():
         raise HTTPException(status_code=499, detail="Client closed connection")
 
+    job_queue = getattr(request.app.state, "job_queue", None)
+    if job_queue is not None and job_queue.full():
+        raise HTTPException(status_code=503, detail="OCR job queue is full")
+
     job_id = str(uuid.uuid4())
     job_store.set(job_id, OCRJobResult(job_id=job_id, status="pending"))
-    
-    # Delegate processing to background task
-    background_tasks.add_task(process_ocr_job, job_id, img, filename, engine, job_store, options)
+
+    if job_queue is not None:
+        try:
+            job_queue.put_nowait((job_id, img, filename, options))
+        except asyncio.QueueFull:
+            raise HTTPException(status_code=503, detail="OCR job queue is full")
+    else:
+        # Delegate processing to background task when lifespan queue is unavailable
+        background_tasks.add_task(process_ocr_job, job_id, img, filename, engine, job_store, options)
     
     return OCRJobResponse(job_id=job_id, status="pending")
 
@@ -315,9 +397,11 @@ async def openai_vision_endpoint(
         contents = await asyncio.to_thread(base64.b64decode, encoded)
         img = await asyncio.to_thread(Image.open, io.BytesIO(contents))
 
-        # Dimension check
+        # Dimension check BEFORE decompressing pixel data
         if img.width * img.height > MAX_PIXELS:
             raise HTTPException(status_code=400, detail="Image dimensions too large")
+
+        img = await asyncio.to_thread(_prepare_rgb_pil_image, img)
 
         if await raw_request.is_disconnected():
             raise HTTPException(status_code=499, detail="Client closed connection")
@@ -334,13 +418,20 @@ async def openai_vision_endpoint(
             },
         )
         loop = asyncio.get_running_loop()
-        result = await loop.run_in_executor(None, _call_engine_ocr, engine, img, "openai_image.jpg", options)
+        semaphore = getattr(raw_request.app.state, "ocr_semaphore", None)
+        ocr_executor = getattr(raw_request.app.state, "ocr_executor", None)
+        ctx = semaphore if semaphore is not None else nullcontext()
+        async with ctx:
+            result = await loop.run_in_executor(
+                ocr_executor, _call_engine_ocr, engine, img, "openai_image.jpg", options
+            )
 
         if await raw_request.is_disconnected():
             raise HTTPException(status_code=499, detail="Client closed connection")
 
         # Format response
         response_text = result.get("markdown", result["text"])
+        page_json = _engine_result_to_ocr_page(result).model_dump_json()
         return ChatCompletionResponse(
             id=f"chatcmpl-{uuid.uuid4()}",
             created=int(time.time()),
@@ -356,7 +447,7 @@ async def openai_vision_endpoint(
                             "type": "function",
                             "function": {
                                 "name": "get_ocr_details",
-                                "arguments": json.dumps({"pages": [_engine_result_to_ocr_page(result).model_dump()]})
+                                "arguments": f'{{"pages":[{page_json}]}}'
                             }
                         }]
                     ),
@@ -374,7 +465,7 @@ async def openai_vision_endpoint(
     except pydantic.ValidationError:
         logger.exception("ValidationError occurred during OpenAI-compatible OCR processing")
         raise HTTPException(status_code=500, detail="An internal error occurred during OCR processing")
-    except (binascii.Error, PIL.UnidentifiedImageError, ValueError) as e:
+    except (binascii.Error, PIL.UnidentifiedImageError, ValueError, OSError) as e:
         logger.warning(f"Invalid image in OpenAI request: {str(e)}")
         raise HTTPException(status_code=400, detail="Invalid request: Invalid image data or format")
     except Exception:
